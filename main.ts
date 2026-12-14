@@ -19,11 +19,12 @@ import { runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
 const LAMPORTS = 1_000_000_000;
-const MAX_POSITIONS = 5;
-const MAX_EXPOSURE_SOL = 2.5;
+const MAX_POSITIONS = 3;
+const MAX_EXPOSURE_SOL = 0.4;
+const MAX_BUYS = 80;
 const FLOW_WINDOW_SLOTS = 60;
 const PACING_TARGET_MINTS = 24;
-const PACING_INTERVAL_SLOTS = 1200;
+const PACING_INTERVAL_SLOTS = 2000;
 
 interface FlowTick {
   slot: number;
@@ -48,6 +49,8 @@ interface PositionMeta {
 const watches = new Map<string, Watch>();
 const metas = new Map<string, PositionMeta>();
 const filledBuyMints = new Set<string>();
+const tradedMints = new Set<string>();
+let buyCount = 0;
 let lastPacingSlot = -PACING_INTERVAL_SLOTS;
 
 function watchFor(mint: string, slot: number): Watch {
@@ -154,10 +157,10 @@ function exitOrders(state: BotState, now: number, pending: Set<string>): OrderIn
     const pnl = meta.entryPrice > 0 ? price / meta.entryPrice - 1 : 0;
     const age = now - meta.entrySlot;
     const sellAll =
-      pnl <= -0.18 ||
+      pnl <= -0.15 ||
       pnl >= 0.9 ||
       (meta.peakPrice >= meta.entryPrice * 1.25 && price <= meta.peakPrice * 0.85) ||
-      (age >= 700 && pnl < 0.08);
+      (age >= 400 && pnl < 0.08);
     if (sellAll) {
       orders.push({
         side: 'sell',
@@ -166,7 +169,7 @@ function exitOrders(state: BotState, now: number, pending: Set<string>): OrderIn
         max_slippage_bps: 1000,
       });
       metas.delete(mint);
-    } else if (pnl >= 0.35 && !meta.bankedHalf && holding.token_amount > 2n) {
+    } else if (pnl >= 0.3 && !meta.bankedHalf && holding.token_amount > 2n) {
       meta.bankedHalf = true;
       orders.push({
         side: 'sell',
@@ -191,6 +194,7 @@ function entryCandidates(state: BotState, now: number, pending: Set<string>): Ca
   for (const curve of state.curves.values()) {
     const mint = curve.mint;
     if (curve.complete || pending.has(mint) || state.positions.has(mint)) continue;
+    if (tradedMints.has(mint) || buyCount >= MAX_BUYS) continue;
     const w = watches.get(mint);
     if (!w) continue;
     const realQuote = Number(curve.real_quote_reserves) / LAMPORTS;
@@ -205,17 +209,17 @@ function entryCandidates(state: BotState, now: number, pending: Set<string>): Ca
     let stake = 0;
     let score = 0;
     if (
-      age <= 14 &&
-      realQuote >= 1.2 &&
-      realQuote <= 4 &&
-      flow.buyShare >= 0.88 &&
-      flow.buyers >= 3 &&
-      flow.buySol >= 1.0
+      age <= 10 &&
+      realQuote >= 1.0 &&
+      realQuote <= 3 &&
+      flow.buyShare >= 0.92 &&
+      flow.buyers >= 4 &&
+      flow.buySol >= 1.2
     ) {
-      stake = Math.min(0.05, sizeCap);
+      stake = Math.min(0.03, sizeCap);
       score = 3 + flow.buyShare + flow.buyers * 0.05;
     } else if (
-      realQuote >= 20 &&
+      realQuote >= 2000 &&
       realQuote <= 85 &&
       flow.buyShare >= 0.72 &&
       flow.netSol >= 1.5 &&
@@ -225,7 +229,7 @@ function entryCandidates(state: BotState, now: number, pending: Set<string>): Ca
       score = 2 + flow.buyShare + Math.min(flow.netSol, 5) * 0.1;
     } else if (
       age <= 300 &&
-      realQuote >= 4 &&
+      realQuote >= 4000 &&
       realQuote <= 20 &&
       flow.buyShare >= 0.85 &&
       flow.netSol >= 0.8 &&
@@ -252,18 +256,18 @@ function pacingCandidate(
   for (const curve of state.curves.values()) {
     const mint = curve.mint;
     if (curve.complete || pending.has(mint) || state.positions.has(mint)) continue;
-    if (filledBuyMints.has(mint)) continue;
+    if (filledBuyMints.has(mint) || tradedMints.has(mint)) continue;
     const w = watches.get(mint);
     if (!w) continue;
     const realQuote = Number(curve.real_quote_reserves) / LAMPORTS;
-    if (realQuote < 1.2 || realQuote > 12) continue;
+    if (realQuote < 1.2 || realQuote > 6) continue;
     const born = w.createdSlot ?? w.firstSlot;
     if (now - born > 600) continue;
     const flow = flowOf(w, now);
-    if (flow.buyShare < (relaxed ? 0.55 : 0.7) || flow.buyers < 2) continue;
+    if (flow.buyShare < (relaxed ? 0.65 : 0.75) || flow.buyers < 2) continue;
     const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     if (price <= 0) continue;
-    const stake = Math.min(0.02, realQuote * 0.009);
+    const stake = Math.min(0.015, realQuote * 0.009);
     if (stake < 0.01) continue;
     const score = flow.buyShare + flow.buyers * 0.02;
     if (!best || score > best.score || (score === best.score && mint < best.mint)) {
@@ -274,6 +278,8 @@ function pacingCandidate(
 }
 
 function buyOrder(candidate: Candidate, now: number): OrderInput {
+  tradedMints.add(candidate.mint);
+  buyCount += 1;
   metas.set(candidate.mint, {
     entrySlot: now,
     entryPrice: candidate.price,
